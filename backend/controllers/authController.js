@@ -1,0 +1,156 @@
+const bcrypt = require("bcryptjs");
+
+const {
+  getUserByEmail,
+  getUserById,
+  createUser,
+  updatePassword
+} = require("../models/userModel");
+const { issueOtp, findValidOtp, markUsed } = require("../services/otpService");
+const {
+  createAccessToken
+} = require("../services/tokenService");
+
+function isValidEmail(email) {
+  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
+}
+
+async function register(req, res) {
+  const { username, email, password } = req.body;
+
+  if (!username || !email || !password) {
+    return res.status(400).json({ message: "Missing fields" });
+  }
+
+  if (!isValidEmail(email) || password.length < 6) {
+    return res.status(400).json({ message: "Invalid email or password" });
+  }
+
+  const existing = await getUserByEmail(email);
+  if (existing) {
+    return res.status(409).json({ message: "Email already registered" });
+  }
+
+  const passwordHash = await bcrypt.hash(password, 10);
+  const payloadJson = JSON.stringify({ username, passwordHash });
+
+  await issueOtp({ email, purpose: "register", payloadJson });
+
+  return res.json({ message: "OTP sent" });
+}
+
+async function verifyOtp(req, res) {
+  const { email, otp } = req.body;
+
+  if (!email || !otp) {
+    return res.status(400).json({ message: "Missing fields" });
+  }
+
+  const record = await findValidOtp(email, otp, "register");
+  if (!record) {
+    return res.status(400).json({ message: "Invalid or expired OTP" });
+  }
+
+  const existing = await getUserByEmail(email);
+  if (existing) {
+    await markUsed(email, "register");
+    return res.status(409).json({ message: "Email already registered" });
+  }
+
+  const payload = JSON.parse(record.payload_json || "{}");
+  if (!payload.username || !payload.passwordHash) {
+    return res.status(400).json({ message: "Invalid OTP payload" });
+  }
+
+  await createUser({
+    username: payload.username,
+    email,
+    passwordHash: payload.passwordHash
+  });
+
+  await markUsed(email, "register");
+
+  return res.status(201).json({ message: "Account created" });
+}
+
+async function login(req, res) {
+  const { email, password } = req.body;
+
+  if (!email || !password) {
+    return res.status(400).json({ message: "Missing fields" });
+  }
+
+  const user = await getUserByEmail(email);
+  if (!user) {
+    return res.status(401).json({ message: "Invalid credentials" });
+  }
+
+  const matches = await bcrypt.compare(password, user.password);
+  if (!matches) {
+    return res.status(401).json({ message: "Invalid credentials" });
+  }
+
+  const accessToken = createAccessToken(user);
+
+  return res.json({
+    accessToken
+  });
+}
+
+async function forgotPassword(req, res) {
+  const { email } = req.body;
+
+  if (!email) {
+    return res.status(400).json({ message: "Missing email" });
+  }
+
+  const user = await getUserByEmail(email);
+  if (user) {
+    await issueOtp({ email, purpose: "reset", payloadJson: null });
+  }
+
+  return res.json({ message: "If the email exists, OTP was sent" });
+}
+
+async function resetPassword(req, res) {
+  const { email, otp, newPassword } = req.body;
+
+  if (!email || !otp || !newPassword) {
+    return res.status(400).json({ message: "Missing fields" });
+  }
+
+  if (newPassword.length < 6) {
+    return res.status(400).json({ message: "Password too short" });
+  }
+
+  const record = await findValidOtp(email, otp, "reset");
+  if (!record) {
+    return res.status(400).json({ message: "Invalid or expired OTP" });
+  }
+
+  const user = await getUserByEmail(email);
+  if (!user) {
+    return res.status(404).json({ message: "User not found" });
+  }
+
+  const passwordHash = await bcrypt.hash(newPassword, 10);
+  await updatePassword(user.id, passwordHash);
+  await markUsed(email, "reset");
+
+  return res.json({ message: "Password updated" });
+}
+
+module.exports = {
+  register,
+  verifyOtp,
+  login,
+  forgotPassword,
+  resetPassword,
+  me: async (req, res) => {
+    const user = await getUserById(req.user.id);
+    if (!user) {
+      return res.status(404).json({ message: "User not found" });
+    }
+    return res.json({ user });
+  }
+};
